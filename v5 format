@@ -1,0 +1,437 @@
+How Our Framework Works
+At Universal we use our own internal framework which we refer to as the "v5 Framework". It is used to create our microservices, processors, and the core NPM packages that they depend upon to do their work.
+
+At a high level:
+
+Microservices expose HTTP APIs (controllers) and perform request/response work.
+Processors consume events (Kafka/Service Bus/etc) and perform background work.
+Connectors are reusable, typed clients for networked dependencies (HTTP, Kafka, SQL, Redis, etc).
+Adapters are app-level wrappers around connectors that apply our conventions (env wiring, error mapping, transforms, logging).
+The request flow in a microservice
+A typical HTTP request flows like this:
+
+
+Client
+  |
+  | HTTP request
+  v
+BaseServer (routing/middleware)
+  |
+  v
+Controller (DTO in)
+  |  - read headers/path/query/body
+  |  - validate (shallow)
+  |  - transform DTO -> logic model
+  v
+Service (use-case)
+  |  - business rules
+  |  - orchestrates dependencies
+  v
+Adapters (app wrappers)
+  |  - env wiring, logging, error mapping
+  v
+Connectors (transport clients)
+  |  - HTTP / SQL / Redis / Kafka / etc
+  v
+External systems
+
+Response path:
+External systems -> connectors -> adapters -> service -> controller (logic -> DTO) -> BaseServer -> client
+
+Errors:
+throw UDX/domain errors anywhere -> ErrorHandlingUtility -> BaseServer maps to HTTP response
+Node entry point (src/app.ts)
+Configures global error handling (which UDX errors map to which handlers).
+Starts the HTTP server.
+Example links: - ms-wait-times/src/app.ts:11-24
+
+
+import "reflect-metadata";
+import { UdxHttpError, WebErrorHandler } from "@udx-node/base-connector";
+import { StatusCodesErrorHandler, UdxHttpBusinessError } from "@udx-node/base-server";
+import { ElasticSearchErrorHandler, UdxElasticSearchError } from "@udx-node/elasticsearch-connector";
+import { ErrorHandlerPriorityEnum, ErrorHandlingUtility } from "@udx-node/error-handling";
+import { SqlErrorHandler, UdxSqlError } from "@udx-node/sql-connector";
+import { UdxValidationError, ValidationErrorHandler } from "@udx-node/validation-decorators";
+import { logger } from "./logger";
+import { Server } from "./server";
+
+ErrorHandlingUtility.configureUtility(logger, {
+    [ErrorHandlerPriorityEnum.LOW]: [
+        [UdxHttpBusinessError, StatusCodesErrorHandler]
+    ],
+    [ErrorHandlerPriorityEnum.MEDIUM]: [
+        [UdxValidationError, ValidationErrorHandler],
+        [UdxHttpError, WebErrorHandler],
+        [UdxElasticSearchError, ElasticSearchErrorHandler],
+        [UdxSqlError, SqlErrorHandler]
+    ]
+});
+
+export const app = new Server(logger);
+app.start();
+HTTP server (src/server.ts)
+Extends BaseServer and registers controllers.
+Wires environment, logger, and optional resort-area validation.
+Example links: - ms-wait-times/src/server.ts:15-30
+
+
+import { BaseServer } from "@udx-node/base-server";
+import { Logger } from "@udx-node/logger";
+import { WaitTimeResortAreaCodeEnum } from "@udx-node/ms-wait-times-connector";
+import { RootController } from "./api/root/root.controller";
+import { WaitTimeAttractionsController } from "./api/wait-time-attractions/wait-time-attractions.controller";
+import { WaitTimeAttractionsOperationsController } from "./api/wait-time-attractions-operations/wait-time-attractions-operations.controller";
+import { WaitTimeQueuesController } from "./api/wait-time-queues/wait-time-queues.controller";
+import { WaitTimeQueuesOperationsController } from "./api/wait-time-queues-operations/wait-time-queues-operations.controller";
+import { WaitTimeSystemController } from "./api/wait-time-system/wait-time-system.controller";
+import { env } from "./env";
+
+export class Server extends BaseServer {
+
+    public constructor(logger: Logger) {
+        super({
+            env,
+            logger,
+            controllers: [
+                RootController,
+                WaitTimeAttractionsOperationsController,
+                WaitTimeAttractionsController,
+                WaitTimeQueuesController,
+                WaitTimeQueuesOperationsController,
+                WaitTimeSystemController
+            ],
+            resortAreaCodes: WaitTimeResortAreaCodeEnum
+        });
+
+        logger.debug("env", env);
+    }
+}
+Controller (HTTP endpoint)
+Defines routes via decorators (@JsonController, @Get, @Post, ...).
+Reads request data (path/query/header/body) and does shallow coordination:
+logs operationId
+performs lightweight validation
+transforms request DTOs into internal models
+calls a service
+transforms internal models into response DTOs
+Example links: - WaitTimeAttractionsController.createWaitTimeAttraction
+
+
+@Post(201)
+public async createWaitTimeAttraction(
+    @PathParam("resortAreaCode") resortAreaCode: WaitTimeResortAreaCodeEnum,
+    @HeaderParam("x-source-id", { required: true }) sourceId: string,
+    @HeaderParam("iv-user", { required: false }) ivUser: string,
+    @HeaderParam("authorization", { required: false }) authToken: string,
+    @Body() waitTimeAttractionCreateRequest: CreateWaitTimeAttractionRequestModel,
+    @ResponseHeaders() responseHeaders: ResponseHeadersContainer
+): Promise<void> {
+    const operationId = "create_wait_time_attraction";
+    logger.info(`${operationId}: Entered`, {
+        resortAreaCode,
+        sourceId,
+        waitTimeAttractionCreateRequest
+    }, operationId);
+
+    const awtUser = new AwtUserLogicModel();
+
+    if (ivUser && authToken) {
+        awtUser.name = JwtUtility.getPayload(authToken)?.name;
+        awtUser.sso = ivUser;
+    } else {
+        awtUser.sso = sourceId;
+    }
+
+    const request = TransformUtility.createModel(CreateWaitTimeAttractionRequestLogicModel, waitTimeAttractionCreateRequest);
+
+    ValidateAttractionQueuesUtility.validate(resortAreaCode, request.queues);
+
+    await ValidateAttractionCategoryUtility.validate(request.category);
+
+    const logic = await CreateWaitTimeAttractionService.createWaitTimeAttraction(resortAreaCode, sourceId, request, awtUser);
+
+    responseHeaders.setETagHeader(logic.revision);
+    responseHeaders.setHeader("Access-Control-Expose-Headers", "*, Authorization, ETag");
+    const id = logic.wait_time_attraction_id;
+    responseHeaders.setLocationHeaders(id, `/resort-areas/${resortAreaCode}/wait-time-attractions/${logic.wait_time_attraction_id}`);
+}
+Service (business logic orchestration)
+Owns the use-case and decision-making.
+Calls adapters for external dependencies.
+Throws domain/UDX errors; relies on global handlers for HTTP mapping.
+Example links: - ms-wait-times/src/api/wait-time-attractions/create-wait-time-attraction.service.ts:37-113
+
+
+public static async createWaitTimeAttraction(
+    resortAreaCode: WaitTimeResortAreaCodeEnum,
+    sourceId: string,
+    createRequest: CreateWaitTimeAttractionRequestModel,
+    awtUser: AwtUserLogicModel
+): Promise<WaitTimeAttractionLogicModel> {
+    const operationId = "CreateWaitTimeAttractionService.createWaitTimeAttraction";
+    logger.info(`${operationId}: Entered`, { resortAreaCode, sourceId }, operationId);
+
+    const waitTimeAttractionId = createRequest.wait_time_attraction_id;
+
+    let existingPlaceId: PlaceResponseModel | null;
+    try {
+        const placesResortAreaCode = ResortAreaUtility.convert<PlacesResortAreaCodeEnum>(PlacesResortAreaCodeEnum, resortAreaCode);
+        existingPlaceId = await MsPlacesServiceAdapter.getPlace(placesResortAreaCode, waitTimeAttractionId);
+    } catch (error) {
+        ErrorHandlingUtility.logUdxError(error, "Error while getting place", operationId, {
+            additionalFields: { id: waitTimeAttractionId }
+        });
+        throw new PlaceIdInvalidError(waitTimeAttractionId, error);
+    }
+
+    if (!existingPlaceId) {
+        logger.error("No Place with attraction Id exists", { id: waitTimeAttractionId }, operationId);
+        throw new PlaceIdInvalidError(waitTimeAttractionId);
+    }
+
+    const transformParameters = {
+        ...createRequest,
+        queues: createRequest.queues.map((queue) => ({
+            ...queue,
+            attractionId: waitTimeAttractionId
+        }))
+    };
+
+    let logicModel = TransformUtility.createModel(WaitTimeAttractionLogicModel, transformParameters, { groups: [TransformGroupEnum.FROM_CREATE] });
+    let databaseModel = TransformUtility.createModel(WaitTimeAttractionDatabaseModel, logicModel, { groups: [TransformGroupEnum.FROM_LOGIC] });
+    try {
+        databaseModel = await SqlDatabaseAdapter.insertWaitTimeAttraction(databaseModel);
+        logicModel = TransformUtility.createModel(WaitTimeAttractionLogicModel, databaseModel, { groups: [TransformGroupEnum.FROM_DATABASE] });
+    } catch (error) {
+        if (
+            ErrorHandlingUtility.isUdxError(
+                error,
+                RecordAlreadyExistsSqlError
+            )
+        ) {
+            throw new AttractionAlreadyExistsError(error);
+        }
+        ErrorHandlingUtility.logUdxError(error, "Attraction creation failed", operationId);
+        throw new AttractionCreationFailedError(error);
+    }
+
+    try {
+        const kafkaModel = TransformUtility.createModel(
+            WaitTimeAttractionUpdateKafkaLogicModel,
+            logicModel,
+            { groups: [TransformGroupEnum.FROM_LOGIC] }
+        );
+
+        await AwtKafkaAdapter.publishAttractionUpdateEvent(
+            kafkaModel,
+            DataLakeEventTypeEnum.CREATE,
+            sourceId,
+            databaseModel.tracking
+        );
+    } catch (error) {
+        logger.warn("Publishing queue create event to kafka failed", {}, operationId);
+    }
+
+    return logicModel;
+}
+Adapters (app-level dependency wrappers)
+Adapters sit between services and connectors.
+
+Common adapter responsibilities: - create/configure connector instances (hostname, auth, timeouts) from env - normalize connector responses (often returning .data only) - translate low-level errors into domain/UDX errors - enforce logging and operationId consistency
+
+Example links: - ms-wait-times/src/adapters/services/ms-places.service.adapter.ts:12-34
+
+
+export class MsPlacesServiceAdapter {
+
+    private static readonly connector: PlacesConnector = new PlacesConnector({
+        logger,
+        hostname: env.serviceConnectors.msPlaces.hostname
+    });
+
+    public static async getPlace(resortAreaCode: PlacesResortAreaCodeEnum, placeId: string): Promise<PlaceResponseModel> {
+
+        const operationId = "MsPlacesServiceAdapter.getPlace";
+        logger.info(`${operationId}: Entered`, { resortAreaCode, placeId }, operationId);
+
+        try {
+            return (await this.connector.getPlace(resortAreaCode, placeId, "en-US")).data;
+        } catch (error) {
+            ErrorHandlingUtility.logUdxError({ error, placeId }, "Error getting place id", operationId);
+            throw error;
+        }
+    }
+}
+Connectors (network and protocol clients)
+Connectors are reusable packages (e.g., @udx-node/ms-places-connector, @udx-node/sql-connector, @udx-node/kafka-connector). They provide typed APIs and handle low-level transport details.
+
+Example links: - ms-wait-times/src/adapters/databases/sql.database.adapter.ts:14-31
+
+
+export class SqlDatabaseAdapter {
+    private static readonly sqlConnector = new SqlConnector({
+        ...env.database.awt,
+        logger,
+        apiCorrelationId: env.apiCorrelationId,
+        entities: [
+            WaitTimeAttractionDatabaseModel,
+            WaitTimeAttractionQueueDatabaseModel,
+            AlternateIdDatabaseModel,
+            WaitTimeQueueLayoutDatabaseModel,
+            WaitTimeSystemConfigDatabaseModel,
+            WaitTimeQueueStatusDatabaseModel
+
+        ]
+    });
+}
+Domain models and transforms
+We keep strict separation between models used at different boundaries:
+
+Request/response models (DTOs) are used at the HTTP boundary and typically live in connector packages. These will always exist in connector repos and not in the microservice repo itself.
+Logic models represent use-case data inside the service.
+Database/Redis models represent persistence shapes.
+Message models represent event payloads.
+Transforming between these shapes is explicit, typically via TransformUtility.createModel(...) with transform groups.
+
+Examples: - Controller converts request DTO → logic model: - Link: ms-wait-times/src/api/wait-time-attractions/wait-time-attractions.controller.ts:84-90
+
+
+const request = TransformUtility.createModel(CreateWaitTimeAttractionRequestLogicModel, waitTimeAttractionCreateRequest);
+
+ValidateAttractionQueuesUtility.validate(resortAreaCode, request.queues);
+
+await ValidateAttractionCategoryUtility.validate(request.category);
+- Service converts logic model → database model and back: - Link: ms-wait-times/src/api/wait-time-attractions/create-wait-time-attraction.service.ts:77-86
+
+let logicModel = TransformUtility.createModel(WaitTimeAttractionLogicModel, transformParameters, { groups: [TransformGroupEnum.FROM_CREATE] });
+let databaseModel = TransformUtility.createModel(WaitTimeAttractionDatabaseModel, logicModel, { groups: [TransformGroupEnum.FROM_LOGIC] });
+try {
+    databaseModel = await SqlDatabaseAdapter.insertWaitTimeAttraction(databaseModel);
+    logicModel = TransformUtility.createModel(WaitTimeAttractionLogicModel, databaseModel, { groups: [TransformGroupEnum.FROM_DATABASE] });
+} catch (error) {
+    // ...
+}
+Error handling
+Instead of mapping every error at every layer, apps configure a shared error-handling pipeline at startup.
+
+ErrorHandlingUtility.configureUtility(...) registers handlers by priority.
+Services/adapters throw or rethrow errors; the HTTP layer converts them to the correct response.
+Examples: - Microservice startup config: - Link: ms-wait-times/src/app.ts:11-21
+
+
+ErrorHandlingUtility.configureUtility(logger, {
+    [ErrorHandlerPriorityEnum.LOW]: [
+        [UdxHttpBusinessError, StatusCodesErrorHandler]
+    ],
+    [ErrorHandlerPriorityEnum.MEDIUM]: [
+        [UdxValidationError, ValidationErrorHandler],
+        [UdxHttpError, WebErrorHandler],
+        [UdxElasticSearchError, ElasticSearchErrorHandler],
+        [UdxSqlError, SqlErrorHandler]
+    ]
+});
+- Processor startup config: proc-wait-times-attraction-list-update_2084/src/app.ts:13-24.
+What makes a processor different?
+Processors are background/event-driven apps. They often include two servers:
+
+an HTTP server for health/metrics (usually no controllers)
+an event consumer/worker that processes messages
+Example: proc-wait-times-attraction-list-update_2084/src/app.ts:26-30:
+
+httpServer is a BaseServer instance (proc-wait-times-attraction-list-update_2084/src/server.ts:9-17) for health/metrics.
+eventServer is a KafkaConsumer implementation (proc-wait-times-attraction-list-update_2084/src/adapters/kafka/consumer.kafka.adapter.ts:31-229).
+The processor message flow
+Using ConsumerKafkaAdapter.worker(...):
+
+Validate the envelope and transform the message into a logic model
+proc-wait-times-attraction-list-update_2084/src/adapters/kafka/consumer.kafka.adapter.ts:59-75
+Call service adapters and caches to gather required state
+pulls current attractions via WaitTimesServiceAdapter.listWaitTimeAttractions (...:77-86)
+reads cached lists from Redis (...:88-103)
+Compute a diff to avoid unnecessary downstream work
+...:105-114 and findDifferences at ...:238-275
+Publish events / write caches / write to object storage / invalidate CDN
+publish to Kafka (...:123-133)
+update Redis cache (...:135-152)
+optionally upload to S3 and invalidate Akamai (...:154-228)
+Base packages at Universal
+@udx-node/base-server is an express.js wrapper that provides the HTTP server foundation: controller registration, middleware, metrics, hardening defaults, and (optional) resort-area-code validation.
+
+public constructor(config: BaseServerConfig) {
+    this.app = express();
+    this.env = config.env ?? new Environment();
+    this.logger = config.logger;
+    this.apiCorrelationId = this.env.apiCorrelationId;
+
+    // CORS
+    const enableCors = this.env.devEnvironments.includes(this.env.environment);
+    if (enableCors) {
+        this.app.use(cors());
+    }
+
+    // Preliminary middlewares
+    this.app.use(bpURLEncode({ extended: false }));
+    this.app.use(ExpressStatic("public"));
+    this.app.use(express.json());
+
+    // The Enrich Request Middleware
+    this.app.use(BaseServer.generateMiddlewareHandler(new EnrichRequestMiddleware()));
+
+    // Request Context
+    this.app.use(RequestContext.Middleware({ logger: this.logger }));
+
+    // Log Request
+    this.app.use(BaseServer.generateMiddlewareHandler(new LogRequestMiddleware(this.logger)));
+
+    // Log Response
+    this.app.use(BaseServer.generateMiddlewareHandler(new LogResponseMiddleware(this.logger)));
+}
+@udx-node/base-connector provides shared connector patterns and cross-cutting concerns like auth/token providers.
+
+public constructor(options: BaseConnectorConfig<TP>) {
+    const operationId = "BaseConnector.constructor";
+
+    this.logger = options.logger;
+
+    if (options.hostname.trim() === "") {
+        const udxError = new InvalidSetupHttpError("Critical Error: Invalid hostname provided by environment variables", undefined, options.hostname);
+        throw ErrorHandlingUtility.logUdxError(udxError, udxError.message, operationId);
+    }
+    this.hostname = UrlUtility.join(options.hostname);
+    this.baseUrl = UrlUtility.join(options.hostname, options.apiVersionUri, options.resource);
+}
+Utilities
+Utilities are shared building blocks used by both services and processors. Common examples:
+
+Logger (@udx-node/logger) with global redaction policy.
+
+public info(message: string, fields: unknown = {}, operationId: string = "unset", correlationId?: string): void {
+    const traceIds = apm.currentTraceIds;
+    correlationId = correlationId ?? this.getDefaultCorrelationId();
+    const resortAreaCode = this.getResortAreaCode();
+    const sourceId = this.getSourceId();
+
+    this.logger.info(message, { operationId, correlationId, resortAreaCode, sourceId, fields, traceIds });
+}
+
+private getSourceId(): string | undefined {
+    try {
+        return RequestContext.sourceId;
+    } catch (error) {
+        // Ignore errors
+    }
+}
+Error-handling (@udx-node/error-handling) for consistent UDX error logging/translation.
+Request context (@udx-node/request-context) for propagating correlation/user identity across layers.
+Transform + validation decorators to keep boundary models strict and self-validating.
+See Also
+Guides
+Models & TransformUtility -- model layers, transform decorators, validation, and data flow
+Using The Logger
+Mock Utilities
+How Processors Work -- processor architecture, error types, retry/dead-letter internals, Kafka vs Service Bus
+How To Make Custom Errors -- HTTP business errors, connector errors, and eventing errors
+
+
+  
